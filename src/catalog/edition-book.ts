@@ -1,6 +1,6 @@
 import { contains, firstOperatingDay, overlap, range, type DayRange } from './calendar.js';
 import { inspectEdition, type EditionInspection, type Header, type ReadableFrame } from '../wire/edition.js';
-import { day, fail, limits, token, type Service } from '../wire/types.js';
+import { day, fail, limits, serviceDirection, token, type Direction, type Service } from '../wire/types.js';
 
 const maximumEditions = 24;
 const maximumHeldBytes = 12 * limits.packetBytes;
@@ -172,15 +172,19 @@ export class EditionBook {
     return frame ? this.indexed(entry, frame) : null;
   }
 
-  forLabel(key: EditionKey, label: string): IndexedService[] {
+  forLabel(key: EditionKey, label: string, direction?: Direction): IndexedService[] {
     const entry = this.entry(key);
     const found = entry.labels.get(token(label, '展签车号', 18)) ?? [];
-    return found.map(frame => this.indexed(entry, frame));
+    return found
+      .filter(frame => direction === undefined || serviceDirection(frame.service) === direction)
+      .map(frame => this.indexed(entry, frame));
   }
 
-  all(key: EditionKey): IndexedService[] {
+  all(key: EditionKey, direction?: Direction): IndexedService[] {
     const entry = this.entry(key);
-    return [...entry.services.values()].map(frame => this.indexed(entry, frame));
+    return [...entry.services.values()]
+      .filter(frame => direction === undefined || serviceDirection(frame.service) === direction)
+      .map(frame => this.indexed(entry, frame));
   }
 
   source(key: EditionKey): Buffer {

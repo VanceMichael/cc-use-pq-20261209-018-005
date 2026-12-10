@@ -1,5 +1,5 @@
 import { EditionBook, type EditionKey, type IndexedService } from './edition-book.js';
-import { day, fail, type Mark } from '../wire/types.js';
+import { day, directionLabel, fail, serviceDirection, type Direction, type Mark } from '../wire/types.js';
 import { running } from '../journey/display.js';
 
 export interface Transition {
@@ -7,6 +7,8 @@ export interface Transition {
   readonly next: EditionKey;
   readonly beforeDay: number;
   readonly afterDay: number;
+  /** 只比较指定方向；省略时比较册内全部行程（旧行为）。 */
+  readonly direction?: Direction;
 }
 
 type Change = 'added' | 'removed' | 'renumbered' | 'stops' | 'minutes' | 'access' | 'unchanged';
@@ -21,11 +23,21 @@ export interface LabelReuse {
   readonly previousService: string;
   readonly nextService: string;
 }
+export interface DirectionTransition {
+  readonly direction: Direction;
+  readonly directionName: string;
+  readonly rows: readonly ServiceChange[];
+  readonly reusedLabels: readonly LabelReuse[];
+}
 export interface TransitionReport {
   readonly before: { day: number; key: EditionKey; fingerprint: string };
   readonly after: { day: number; key: EditionKey; fingerprint: string };
   readonly rows: readonly ServiceChange[];
   readonly reusedLabels: readonly LabelReuse[];
+  /** 指定方向比较时回显；未指定时为 undefined。 */
+  readonly direction?: Direction;
+  /** 册内存在的每个方向各自的换版结论，便于回答“哪个方向变了”。 */
+  readonly directionReports: readonly DirectionTransition[];
 }
 
 function sameStations(left: readonly Mark[], right: readonly Mark[]): boolean {
@@ -84,6 +96,35 @@ function indexed(services: IndexedService[], date: number): Map<string, IndexedS
   return entries;
 }
 
+const DIRECTION_ORDER: readonly Direction[] = ['out', 'back'];
+
+function compareDirection(
+  book: EditionBook,
+  previous: EditionKey,
+  next: EditionKey,
+  beforeDay: number,
+  afterDay: number,
+  direction?: Direction,
+): { rows: ServiceChange[]; reusedLabels: LabelReuse[] } {
+  const left = indexed(book.all(previous, direction), beforeDay);
+  const right = indexed(book.all(next, direction), afterDay);
+  const keys = [...new Set([...left.keys(), ...right.keys()])].sort();
+  return {
+    rows: keys.map(id => movement(id, left.get(id), right.get(id))),
+    reusedLabels: labelReuse(left, right),
+  };
+}
+
+function presentDirections(book: EditionBook, keys: readonly EditionKey[]): Direction[] {
+  const found = new Set<Direction>();
+  for (const key of keys) {
+    for (const item of book.all(key)) {
+      found.add(serviceDirection(item.frame.service));
+    }
+  }
+  return DIRECTION_ORDER.filter(direction => found.has(direction));
+}
+
 function labelReuse(left: Map<string, IndexedService>, right: Map<string, IndexedService>): LabelReuse[] {
   const nextByLabel = new Map([...right.values()].map(record => [record.frame.service.label, record.frame.service.id]));
   const result: LabelReuse[] = [];
@@ -109,13 +150,41 @@ export function compareEditions(book: EditionBook, input: Transition): Transitio
   if (before?.key.number !== input.previous.number || after?.key.number !== input.next.number) {
     fail('missing', '指定比较日与登记版次不对应');
   }
-  const left = indexed(book.all(input.previous), beforeDay);
-  const right = indexed(book.all(input.next), afterDay);
-  const keys = [...new Set([...left.keys(), ...right.keys()])].sort();
-  return {
+  const head = {
     before: { day: beforeDay, key: before.key, fingerprint: before.fingerprint },
     after: { day: afterDay, key: after.key, fingerprint: after.fingerprint },
-    rows: keys.map(id => movement(id, left.get(id), right.get(id))),
-    reusedLabels: labelReuse(left, right),
+  };
+  if (input.direction !== undefined) {
+    const result = compareDirection(book, input.previous, input.next, beforeDay, afterDay, input.direction);
+    const directionReport: DirectionTransition = {
+      direction: input.direction,
+      directionName: directionLabel(input.direction),
+      rows: result.rows,
+      reusedLabels: result.reusedLabels,
+    };
+    return {
+      ...head,
+      rows: result.rows,
+      reusedLabels: result.reusedLabels,
+      direction: input.direction,
+      directionReports: [directionReport],
+    };
+  }
+  const combined = compareDirection(book, input.previous, input.next, beforeDay, afterDay);
+  const directions = presentDirections(book, [input.previous, input.next]);
+  const directionReports: DirectionTransition[] = directions.map(direction => {
+    const result = compareDirection(book, input.previous, input.next, beforeDay, afterDay, direction);
+    return {
+      direction,
+      directionName: directionLabel(direction),
+      rows: result.rows,
+      reusedLabels: result.reusedLabels,
+    };
+  });
+  return {
+    ...head,
+    rows: combined.rows,
+    reusedLabels: combined.reusedLabels,
+    directionReports,
   };
 }

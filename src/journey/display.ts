@@ -1,6 +1,9 @@
 import { absolute, clock, minutesPerDay, onServiceDay, operates, type Clock } from '../catalog/calendar.js';
 import { EditionBook, type EditionKey, type IndexedService } from '../catalog/edition-book.js';
-import { boundedInt, day, fail, limits, token, type Mark, type Service } from '../wire/types.js';
+import {
+  boundedInt, day, directionCode, directionLabel, normalizeDirection, fail, limits, token,
+  serviceDirection, type Direction, type Mark, type Service,
+} from '../wire/types.js';
 
 export interface Window {
   readonly issuer: string;
@@ -10,12 +13,20 @@ export interface Window {
   readonly latest: Clock;
   readonly label?: string;
   readonly limit?: number;
+  /** 只查一个方向；省略时返回册内全部方向。 */
+  readonly direction?: Direction;
+  /** 按固定路线号过滤（两方向共享同一路线号时不会互相替换）。 */
+  readonly route?: string;
 }
 
 export interface SelectedJourney {
   readonly stableService: string;
   readonly printedLabel: string;
   readonly origin: number;
+  readonly direction: Direction;
+  readonly directionCode: number;
+  readonly directionName: string;
+  readonly route: string;
   readonly edition: EditionKey;
   readonly editionFingerprint: string;
   readonly source: { readonly index: number; readonly offset: number; readonly length: number; readonly digest: string };
@@ -53,10 +64,15 @@ function result(row: IndexedService, origin: number, left: number, right: number
   if (board.departure === null || alight.arrival === null || !board.boards || !alight.alights) {
     fail('invalid', '该行程站点不能办理上车或下车');
   }
+  const direction = serviceDirection(service);
   return {
     stableService: service.id,
     printedLabel: service.label,
     origin,
+    direction,
+    directionCode: directionCode(direction),
+    directionName: directionLabel(direction),
+    route: service.route ?? service.id,
     edition: { issuer: edition.issuer, number: edition.number },
     editionFingerprint,
     source: { index: frame.index, offset: frame.offset, length: frame.length, digest: frame.digest },
@@ -78,6 +94,8 @@ interface NormalizedWindow {
   readonly latest: Clock;
   readonly label?: string;
   readonly limit: number;
+  readonly direction?: Direction;
+  readonly route?: string;
 }
 
 export function checkedWindow(raw: Window): NormalizedWindow {
@@ -95,7 +113,9 @@ export function checkedWindow(raw: Window): NormalizedWindow {
   }
   const limit = raw.limit === undefined ? 40 : boundedInt(raw.limit, 1, maximumResults, '返回数量');
   const label = raw.label === undefined ? {} : { label: token(raw.label, '展签车号', 18) };
-  return { issuer, from, to, earliest, latest, limit, ...label };
+  const direction = raw.direction === undefined ? {} : { direction: normalizeDirection(raw.direction, '查询方向') };
+  const route = raw.route === undefined ? {} : { route: token(raw.route, '固定路线号') };
+  return { issuer, from, to, earliest, latest, limit, ...label, ...direction, ...route };
 }
 
 function lowerOrder(left: SelectedJourney, right: SelectedJourney): number {
@@ -103,6 +123,7 @@ function lowerOrder(left: SelectedJourney, right: SelectedJourney): number {
     || absolute(left.alighting.arrival) - absolute(right.alighting.arrival)
     || left.stableService.localeCompare(right.stableService)
     || left.boarding.stopIndex - right.boarding.stopIndex
+    || left.direction.localeCompare(right.direction)
     || left.edition.number - right.edition.number;
 }
 
@@ -143,6 +164,12 @@ function fromService(
   if (!running(service, origin)) {
     return;
   }
+  if (window.direction !== undefined && serviceDirection(service) !== window.direction) {
+    return;
+  }
+  if (window.route !== undefined && service.route !== window.route) {
+    return;
+  }
   const min = absolute(window.earliest) - origin * minutesPerDay;
   const max = absolute(window.latest) - origin * minutesPerDay;
   let destination = -1;
@@ -168,7 +195,9 @@ export function findJourneys(book: EditionBook, input: Window): WindowResult {
       continue;
     }
     editionNumbers.add(edition.key.number);
-    const candidates = window.label === undefined ? book.all(edition.key) : book.forLabel(edition.key, window.label);
+    const candidates = window.label === undefined
+      ? book.all(edition.key, window.direction)
+      : book.forLabel(edition.key, window.label, window.direction);
     for (const indexed of candidates) {
       fromService(indexed, origin, window, ranked);
     }
@@ -182,6 +211,9 @@ export interface JourneySelection {
   readonly origin: number;
   readonly boardAt: number;
   readonly leaveAt: number;
+  /** 显式方向可防止共享路线号的两个方向被互相替换。 */
+  readonly direction?: Direction;
+  readonly route?: string;
 }
 
 export function describeJourney(book: EditionBook, selection: JourneySelection): SelectedJourney {
@@ -189,6 +221,16 @@ export function describeJourney(book: EditionBook, selection: JourneySelection):
   const indexed = book.forService(selection.edition, selection.service);
   if (!indexed || !running(indexed.frame.service, origin)) {
     fail('missing', '指定冻结版次在该日没有这趟行程');
+  }
+  const actualDirection = serviceDirection(indexed.frame.service);
+  if (selection.direction !== undefined && selection.direction !== actualDirection) {
+    fail('mismatch',
+      `行程 ${selection.service} 属于${directionLabel(actualDirection)}，不能按${directionLabel(selection.direction)}领取`);
+  }
+  // 领取凭证里的路线号取“显式 route，否则固定行程 ID”的解析值，重放时按同一规则核对。
+  const actualRoute = indexed.frame.service.route ?? indexed.frame.service.id;
+  if (selection.route !== undefined && selection.route !== actualRoute) {
+    fail('mismatch', `行程 ${selection.service} 不属于固定路线 ${selection.route}`);
   }
   const end = indexed.frame.service.marks.length - 1;
   const left = boundedInt(selection.boardAt, 0, end, '上车站位置');

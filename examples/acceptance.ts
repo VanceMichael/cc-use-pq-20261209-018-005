@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { cutover, earlier, issuer, later, oldLast } from './synthetic.js';
+import { runDirectionalAcceptance } from './directional.js';
 import { EditionBook } from '../src/catalog/edition-book.js';
 import { compareEditions } from '../src/catalog/transition.js';
 import { makeReceipt, verifyReceipt } from '../src/handover/receipt.js';
@@ -38,7 +39,9 @@ const change = compareEditions(shelf, {
   previous: { issuer, number: 17 }, next: { issuer, number: 18 }, beforeDay: oldLast, afterDay: cutover,
 });
 assert.equal(change.reusedLabels[0].nextService, 'GLASS');
+const directional = runDirectionalAcceptance();
 console.log(JSON.stringify({
   damagedFrames: 1, laterEdition: 18, overnightLabel: ticket.printedLabel,
   claimedEdition: readback.edition.number, reassignedLabel: change.reusedLabels[0].label,
+  directional,
 }));

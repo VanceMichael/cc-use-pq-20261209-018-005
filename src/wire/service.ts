@@ -1,13 +1,14 @@
 import { Reader, Writer } from './bytes.js';
 import {
-  boundedInt, day, fail, limits, readable, token,
-  type Mark, type Service,
+  boundedInt, day, directionCode, directionFromCode, fail, limits, readable, token,
+  serviceDirection, type Mark, type Service,
 } from './types.js';
 
 const absent = 0xffff;
 const boardBit = 1;
 const alightBit = 2;
 const markBits = boardBit | alightBit;
+const directionTrailerTag = 1;
 
 function offset(value: number | null): number | null {
   return value === null ? null : boundedInt(value, 0, limits.maximumOffset, '到离分钟');
@@ -52,6 +53,12 @@ function checkMark(mark: Mark, index: number, total: number, prior: number): num
 export function checkService(service: Service): void {
   token(service.id, '固定行程编号');
   token(service.label, '展签车号', 18);
+  if (service.direction !== undefined && service.direction !== 'out' && service.direction !== 'back') {
+    fail('invalid', '行程方向只能是 out（去程）或 back（返程）');
+  }
+  if (service.route !== undefined) {
+    token(service.route, '固定路线号');
+  }
   const firstDay = day(service.firstDay);
   const lastDay = day(service.lastDay);
   if (firstDay > lastDay) {
@@ -89,7 +96,33 @@ export function encodeService(service: Service): Buffer {
   for (const mark of service.marks) {
     writeMark(writer, mark);
   }
+  // 方向/路线扩展尾：仅在记录显式携带时写出，保证旧记录逐字节不变。
+  if (service.direction !== undefined || service.route !== undefined) {
+    writer.u8(directionTrailerTag)
+      .u8(directionCode(serviceDirection(service)))
+      .u8(service.route === undefined ? 0 : 1);
+    if (service.route !== undefined) {
+      writer.text(service.route, 24);
+    }
+  }
   return writer.finish();
+}
+
+function readDirectionTrailer(reader: Reader): Pick<Service, 'direction' | 'route'> {
+  if (reader.remaining === 0) {
+    return {};
+  }
+  const tagPosition = reader.position;
+  if (reader.u8() !== directionTrailerTag) {
+    fail('version', '行程帧的方向扩展标记无法识别', tagPosition);
+  }
+  const direction = directionFromCode(reader.u8());
+  const hasRoute = reader.u8();
+  if (hasRoute !== 0 && hasRoute !== 1) {
+    fail('invalid', '路线号存在标记非法', reader.position - 1);
+  }
+  const route = hasRoute === 1 ? reader.text('固定路线号', 24) : undefined;
+  return route === undefined ? { direction } : { direction, route };
 }
 
 function readMark(reader: Reader): Mark {
@@ -127,8 +160,9 @@ export function decodeService(payload: Buffer, base = 0): Service {
   for (let i = 0; i < count; i += 1) {
     marks.push(readMark(reader));
   }
+  const extension = readDirectionTrailer(reader);
   reader.end();
-  const service = { id, label, firstDay, lastDay, daysOfWeek, marks };
+  const service: Service = { id, label, firstDay, lastDay, daysOfWeek, marks, ...extension };
   checkService(service);
   return service;
 }

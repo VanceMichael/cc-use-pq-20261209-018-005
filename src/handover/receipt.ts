@@ -1,7 +1,10 @@
 import { EditionBook, type EditionKey } from '../catalog/edition-book.js';
 import { describeJourney, type JourneySelection, type SelectedJourney } from '../journey/display.js';
 import { Reader, Writer, digest, digestSize, hexDigest, sameDigest } from '../wire/bytes.js';
-import { boundedInt, day, fail, limits, readable, token } from '../wire/types.js';
+import {
+  boundedInt, day, directionCode, directionFromCode, fail, limits, readable, token,
+  type Direction,
+} from '../wire/types.js';
 
 const signature = Buffer.from('XCVR');
 const version = 1;
@@ -20,6 +23,8 @@ interface Ticket {
   readonly boardAt: number;
   readonly leaveAt: number;
   readonly label: string;
+  readonly direction: Direction;
+  readonly route: string;
   readonly boardName: string;
   readonly leaveName: string;
   readonly boardMinute: number;
@@ -38,7 +43,7 @@ export interface VerifiedReceipt {
 }
 
 function selectionKey(input: Omit<JourneySelection, 'edition'>): string {
-  return [input.origin, input.service, input.boardAt, input.leaveAt].join('/');
+  return [input.origin, input.service, input.boardAt, input.leaveAt, input.direction ?? 'out', input.route ?? ''].join('/');
 }
 
 function ticketOf(journey: SelectedJourney): Ticket {
@@ -49,6 +54,8 @@ function ticketOf(journey: SelectedJourney): Ticket {
     boardAt: boarding.stopIndex,
     leaveAt: alighting.stopIndex,
     label: journey.printedLabel,
+    direction: journey.direction,
+    route: journey.route,
     boardName: boarding.name,
     leaveName: alighting.name,
     boardMinute: (boarding.departure.day - journey.origin) * 1440 + boarding.departure.minute,
@@ -71,11 +78,13 @@ function writeTicket(writer: Writer, ticket: Ticket): void {
     .u16(ticket.leaveMinute)
     .u32(ticket.offset)
     .u32(ticket.length)
-    .push(Buffer.from(ticket.frameDigest, 'hex'));
+    .push(Buffer.from(ticket.frameDigest, 'hex'))
+    .u8(directionCode(ticket.direction))
+    .text(ticket.route, 24);
 }
 
 function readTicket(reader: Reader): Ticket {
-  return {
+  const ticket = {
     origin: day(reader.u16()),
     service: token(reader.text('固定行程编号', 24), '固定行程编号'),
     boardAt: reader.u8(),
@@ -89,6 +98,9 @@ function readTicket(reader: Reader): Ticket {
     length: boundedInt(reader.u32(), 1, limits.frameBytes, '行程帧长度'),
     frameDigest: reader.take(digestSize).toString('hex'),
   };
+  const direction = directionFromCode(reader.u8());
+  const route = token(reader.text('固定路线号', 24), '固定路线号');
+  return { ...ticket, direction, route };
 }
 
 export function makeReceipt(book: EditionBook, request: ReceiptRequest): Buffer {
@@ -116,7 +128,8 @@ export function makeReceipt(book: EditionBook, request: ReceiptRequest): Buffer 
 
 function checkTicket(saved: Ticket, actual: Ticket): void {
   const keys: (keyof Ticket)[] = [
-    'origin', 'service', 'boardAt', 'leaveAt', 'label', 'boardName', 'leaveName',
+    'origin', 'service', 'boardAt', 'leaveAt', 'label', 'direction', 'route',
+    'boardName', 'leaveName',
     'boardMinute', 'leaveMinute', 'offset', 'length', 'frameDigest',
   ];
   for (const key of keys) {
